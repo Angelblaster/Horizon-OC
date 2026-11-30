@@ -46,7 +46,8 @@ jobs:
       - name: Install ccache
         run: |
           apt-get update
-          apt-get install -y ccache
+          # python3-lz4: exosphere's split_program.py packs the secure monitor with lz4 (same as AMS's Dockerfile)
+          apt-get install -y ccache python3 python3-lz4
         shell: bash
 
       # -------------------------------------------------
@@ -185,6 +186,33 @@ jobs:
           hactool -t kip1 out/nintendo_nx_arm64_armv8a/release/loader.kip --uncompress=hoc.kip
           mkdir -p "$DIST_DIR/atmosphere/kips"
           cp -v hoc.kip "$DIST_DIR/atmosphere/kips/hoc.kip"
+
+      # -------------------------------------------------
+      # exosphere.bin, built from the same AMS tree as hoc.kip (ams_ver.txt)
+      # -------------------------------------------------
+      - name: Patch exosphere
+        shell: bash
+        run: |
+          # Exactly the files build.sh applies (the BPMP / "I REFUSE" patches were reverted upstream)
+          EXO_SRC="Source/Atmosphere-Patches"
+          EXO_DEST="build/exosphere/program/source/smc"
+          LIBEXO_DEST="build/libraries/libexosphere/include/exosphere/secmon"
+          for f in secmon_define_emc_access_table.inc secmon_emc_access_table_data.inc \
+                   secmon_define_emc01_access_table.inc secmon_emc01_access_table_data.inc \
+                   secmon_define_rtc_pmc_access_table.inc secmon_rtc_pmc_access_table_data.inc \
+                   secmon_smc_register_access.cpp secmon_smc_handler.cpp; do
+            cp -v "$EXO_SRC/$f" "$EXO_DEST/"
+          done
+          cp -v "$EXO_SRC/secmon_memory_layout.hpp" "$LIBEXO_DEST/"
+
+      - name: Build exosphere
+        working-directory: build/exosphere
+        shell: bash
+        run: |
+          # No CC/CXX override: exosphere also builds an arm7tdmi (BPMP) library with devkitARM
+          make -j$(nproc)
+          mkdir -p "$DIST_DIR/atmosphere"
+          cp -v out/nintendo_nx_arm64_armv8a/release/exosphere.bin "$DIST_DIR/atmosphere/exosphere.bin"
 
       - name: ccache stat
         run: |
