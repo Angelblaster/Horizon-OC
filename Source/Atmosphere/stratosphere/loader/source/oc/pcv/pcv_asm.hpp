@@ -44,6 +44,15 @@ namespace ams::ldr::hoc::pcv {
         return ins & ((1 << 5) - 1);
     };
 
+    /* Rn (bits 9:5) and Rm (bits 20:16) to get registers. */
+    inline auto AsmGetRn = [](u32 ins) -> u32 { return (ins >> 5) & 0x1Fu; };
+    inline auto AsmGetRm = [](u32 ins) -> u32 { return (ins >> 16) & 0x1Fu; };
+
+    /* Add (shifted register), 64-bit: sf=1 op=0 S=0 01011 shift(2) 0 Rm imm6 Rn Rd. */
+    inline auto AsmIsAddShiftedReg64 = [](u32 ins) {
+        return (ins & 0xFF200000u) == 0x8B000000u;
+    };
+
     inline auto asm_set_rd = [](u32 ins, u8 rd) {
         return (ins & 0xFFFFFFE0) | (rd & 0x1F);
     };
@@ -99,6 +108,125 @@ namespace ams::ldr::hoc::pcv {
         const u32 immlo = static_cast<u32>(delta & 0x3);
         const u32 immhi = static_cast<u32>((delta >> 2) & 0x7FFFF);
         return (ins & ~((0x3u << 29) | (0x7FFFFu << 5))) | (immlo << 29) | (immhi << 5);
+    };
+
+    /* adrp: bit31=1, bits 28:24 = 10000. */
+    inline auto AsmIsAdrp = [](u32 ins) -> bool {
+        return (ins & 0x9F000000u) == 0x90000000u;
+    };
+
+    /* add (immediate), 64-bit: sf=1 op=0 S=0 100010 sh imm12 Rn Rd. */
+    inline auto AsmIsAddImm64 = [](u32 ins) -> bool {
+        return (ins & 0xFF800000u) == 0x91000000u;
+    };
+
+    inline auto AsmGetImm12 = [](u32 ins) -> u32 {
+        return (ins >> 10) & 0xFFFu;
+    };
+
+    inline auto AsmMakeAddImm64 = [](u32 rd, u32 rn, u32 imm12) -> u32 {
+        return 0x91000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu);
+    };
+
+    /* ldr Xt,[Xn,#byteOff] */
+    inline auto AsmMakeLdrImm64 = [](u32 rt, u32 rn, u32 byteOff) -> u32 {
+        return 0xF9400000u | (((byteOff / 8u) & 0xFFFu) << 10) | ((rn & 0x1Fu) << 5) | (rt & 0x1Fu);
+    };
+
+    /* ldr Xt,[Xn,#imm] (unsigned offset). */
+    inline auto AsmIsLdrImm64 = [](u32 ins) -> bool {
+        return (ins & 0xFFC00000u) == 0xF9400000u;
+    };
+
+    /* str Xt,[Xn,#imm] (unsigned offset). */
+    inline auto AsmIsStrImm64 = [](u32 ins) -> bool {
+        return (ins & 0xFFC00000u) == 0xF9000000u;
+    };
+
+    /* Byte offset of a 64-bit unsigned-offset ldr/str. */
+    inline auto AsmGetLdStImm64Off = [](u32 ins) -> u32 {
+        return ((ins >> 10) & 0xFFFu) * 8u;
+    };
+
+    /* mov Xd,X<rm>  ==  orr Xd,XZR,X<rm>  (matches any Rd). */
+    inline auto AsmIsMovReg = [](u32 ins, u32 rm) -> bool {
+        return (ins & 0xFFFFFFE0u) == (0xAA0003E0u | ((rm & 0x1Fu) << 16));
+    };
+
+    /* add Xd,sp,#imm12 (shift 0). */
+    inline auto AsmIsAddSpImm = [](u32 ins) -> bool {
+        return (ins & 0xFFC003E0u) == 0x910003E0u;
+    };
+
+    /* sub Xd,x29,#imm12 (shift 0). */
+    inline auto AsmIsSubX29Imm = [](u32 ins) -> bool {
+        return (ins & 0xFFC003E0u) == 0xD10003A0u;
+    };
+
+    inline auto AsmIsBl    = [](u32 ins) -> bool { return (ins & 0xFC000000u) == 0x94000000u; }; /* bl  */
+    inline auto AsmIsBCond = [](u32 ins) -> bool { return (ins & 0xFF000010u) == 0x54000000u; }; /* b.c */
+
+    /* movz Wd,#imm16 (no shift). */
+    inline auto AsmMakeMovzW = [](u32 rd, u16 imm16) -> u32 {
+        return 0x52800000u | (static_cast<u32>(imm16) << 5) | (rd & 0x1Fu);
+    };
+
+    /* Byte target address of a b/bl at pc. */
+    inline auto AsmBranchTarget = [](u32 ins, uintptr_t pc) -> uintptr_t {
+        s64 off = static_cast<s64>((ins & 0x03FFFFFFu) << 2);
+        off = (off << 36) >> 36;   /* sign-extend the 28-bit branch offset */
+        return static_cast<uintptr_t>(static_cast<s64>(pc) + off);
+    };
+
+    /* adrp Rd, target */
+    inline auto AsmMakeAdrp = [](uintptr_t pc, uintptr_t target, u32 rd) -> u32 {
+        const s64 delta = static_cast<s64>(target & ~static_cast<uintptr_t>(0xFFF))
+                        - static_cast<s64>(pc & ~static_cast<uintptr_t>(0xFFF));
+        const u32 imm   = static_cast<u32>((delta >> 12) & 0x1FFFFF);   /* 21-bit page */
+        const u32 immlo = imm & 0x3;
+        const u32 immhi = (imm >> 2) & 0x7FFFF;
+        return 0x90000000u | (immlo << 29) | (immhi << 5) | (rd & 0x1Fu);
+    };
+
+    /* ldr Wt,[Xn,#byteOff] (unsigned offset, scaled by 4). */
+    inline auto AsmMakeLdrImm32 = [](u32 rt, u32 rn, u32 byteOff) -> u32 {
+        return 0xB9400000u | (((byteOff / 4u) & 0xFFFu) << 10) | ((rn & 0x1Fu) << 5) | (rt & 0x1Fu);
+    };
+
+    /* str Wt,[Xn,#byteOff] (unsigned offset, scaled by 4). */
+    inline auto AsmMakeStrImm32 = [](u32 rt, u32 rn, u32 byteOff) -> u32 {
+        return 0xB9000000u | (((byteOff / 4u) & 0xFFFu) << 10) | ((rn & 0x1Fu) << 5) | (rt & 0x1Fu);
+    };
+
+    /* str Xt,[Xn,#byteOff] (unsigned offset, scaled by 8). */
+    inline auto AsmMakeStrImm64 = [](u32 rt, u32 rn, u32 byteOff) -> u32 {
+        return 0xF9000000u | (((byteOff / 8u) & 0xFFFu) << 10) | ((rn & 0x1Fu) << 5) | (rt & 0x1Fu);
+    };
+
+    /* add Wd,Wn,#imm12 (shift 0). */
+    inline auto AsmMakeAddImm32 = [](u32 rd, u32 rn, u32 imm12) -> u32 {
+        return 0x11000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu);
+    };
+
+    /* cmp Wn,#imm12  ==  subs wzr,Wn,#imm12. */
+    inline auto AsmMakeCmpImm32 = [](u32 rn, u32 imm12) -> u32 {
+        return 0x7100001Fu | ((imm12 & 0xFFFu) << 10) | ((rn & 0x1Fu) << 5);
+    };
+
+    /* b.<cond> to (pc + wordOffset * 4). */
+    constexpr u32 CondHs = 0x2; /* unsigned >= (aka cs) */
+    inline auto AsmMakeBCond = [](u32 cond, s32 wordOffset) -> u32 {
+        return 0x54000000u | ((static_cast<u32>(wordOffset) & 0x7FFFFu) << 5) | (cond & 0xFu);
+    };
+
+    /* add Xd,Xn,Xm,lsl #shift */
+    inline auto AsmMakeAddShiftedReg64 = [](u32 rd, u32 rn, u32 rm, u32 lsl) -> u32 {
+        return 0x8B000000u | ((rm & 0x1Fu) << 16) | ((lsl & 0x3Fu) << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu);
+    };
+
+    /* Rewrite a scaled immediate-offset load/store (`op Wt,[Xn,#imm]`) into its register-offset form */
+    inline auto AsmSetLdStRegOffset = [](u32 ldstImm, u32 rm) -> u32 {
+        return (ldstImm & 0xC0C003FFu) | 0x38207800u | ((rm & 0x1Fu) << 16);
     };
 
     inline auto AsmIsLdpX = [](u32 ins) {
@@ -202,6 +330,45 @@ namespace ams::ldr::hoc::pcv {
 
             if (AsmIsFramePush(*candidate)) {
                 return candidate;
+            }
+        }
+
+        return nullptr;
+    }
+
+    /* stp x29,x30,[sp,#imm] (signed offset, no writeback). */
+    inline bool AsmIsFramePushOffset(u32 ins) {
+        constexpr u32 FramePushMask  = 0xFFC07FFF;
+        constexpr u32 FramePushValue = 0xA9007BFD;
+        return (ins & FramePushMask) == FramePushValue;
+    }
+
+    /* sub sp,sp,#imm12 (shift 0 or 12). */
+    inline bool AsmIsSpSubImm(u32 ins) {
+        return (ins & 0xFF8003FFu) == 0xD10003FFu;
+    }
+
+    inline constexpr u32 RetIns = 0xD65F03C0u;
+
+    /* Like FindFnPrologue, but also understands "sub sp,sp,#n ; stp x29,x30,[sp,#m]" and never walks */
+    /* backwards past a ret, so it can't hand back the prologue of the previous function. */
+    inline u32 *FindFnPrologueStrict(u32 *ptr, u32 margin, u32 *nsoStart) {
+        for (u32 i = 0; i <= margin; ++i) {
+            u32 *candidate = ptr - i;
+            if (candidate < nsoStart) {
+                break;
+            }
+
+            if (*candidate == RetIns) {
+                break;
+            }
+
+            if (AsmIsFramePush(*candidate)) {
+                return candidate;
+            }
+
+            if (AsmIsFramePushOffset(*candidate) && candidate - 1 >= nsoStart && AsmIsSpSubImm(candidate[-1])) {
+                return candidate - 1;
             }
         }
 

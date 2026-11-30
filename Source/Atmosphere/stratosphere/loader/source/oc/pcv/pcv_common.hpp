@@ -173,6 +173,22 @@ namespace ams::ldr::hoc::pcv {
     constexpr size_t DvfsTableEntryCount = 32;
     constexpr size_t DvfsTableEntryLimit = DvfsTableEntryCount - 1;
 
+    // EMC-only limit, used by the 33MHz step mode (EMC 64 LUT patches).
+    constexpr size_t EmcDvfsTableEntryCount = 64;
+    constexpr size_t EmcDvfsTableEntryLimit = EmcDvfsTableEntryCount - 1;
+
+    /* pcv shared clock bus (C2/C3 bus). Its allowed frequency table is only 32 entries long in pcv. */
+    struct SharedClkBus {
+        u64 moduleId;
+        u32 currentRateHz;
+        u32 padding0;
+        u32 *allowedFreqTable;
+        u32 allowedFreqCount;
+        u32 padding1;
+    };
+    static_assert(offsetof(SharedClkBus, allowedFreqTable) == 0x10);
+    static_assert(offsetof(SharedClkBus, allowedFreqCount) == 0x18);
+
     template<typename T>
     size_t GetDvfsTableEntryCount(T *table_head) {
         using NT = std::remove_const_t<std::remove_volatile_t<T>>;

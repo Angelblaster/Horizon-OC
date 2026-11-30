@@ -20,6 +20,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <array>
 #include <vector>
 #include "pcv.hpp"
 #include "../mtc_timing_value.hpp"
@@ -620,6 +621,32 @@ namespace ams::ldr::hoc::pcv::mariko {
     namespace {
         std::vector<u32> newEmcList;
         u32 *nsoStart;
+
+        /* 33MHz step mode (EMC 64 LUT). */
+        bool g_lut64Active = false; /* The EMC 64 LUT patches are applied on this boot. */
+        bool g_lut64DryRun = false; /* Probe pass: validate the patch sites, write nothing. */
+
+        /* C2/C3 bus frequency table relocation (pcv keeps a 32-entry table per bus). */
+        constexpr u32 BusFreqTableCount   = 2;   /* C2BUS and C3BUS. */
+        constexpr u32 BusFreqTableEntries = 128; /* Generous: a 64-entry EMC list can never overflow it. */
+        constexpr u32 BusFreqTableShift   = 9;   /* log2(BusFreqTableEntries * sizeof(u32)) */
+        constexpr u32 BusTrampolineWords  = 11;
+
+        struct BusRelocData {
+            u32 counter;
+            u32 reserved[3];
+            u32 table[BusFreqTableCount][BusFreqTableEntries];
+        };
+        static_assert(offsetof(BusRelocData, table) == 0x10);
+        static_assert(sizeof(u32) * BusFreqTableEntries == (1u << BusFreqTableShift));
+
+        struct {
+            u32 *call      = nullptr; /* bl GetDvfsRailUniqueFreqList */
+            u32 busReg     = 0;
+            u32 bufReg     = 0;
+            u32 bufOff     = 0;
+            u32 scratch[3] = {};
+        } busReloc;
     }
 
     void MtcGenerateJedecTable() {
@@ -660,9 +687,36 @@ namespace ams::ldr::hoc::pcv::mariko {
         newEmcList.resize(std::min(newEmcList.size(), DvfsTableEntryLimit));
     }
 
-    void MtcGenerateFreqTables() {
+    /* ~33.33MHz steps, rounded the same way as the other step modes (every other entry is a 66MHz step). */
+    /* Only used with the EMC 64 LUT, so the list may hold up to EmcDvfsTableEntryLimit entries. */
+    void MtcGenerate33StepTable() {
+        const u32 stepFreqs33[] = {
+            1633000, 1666000, 1700000, 1733000, 1766000, 1800000, 1833000, 1866000, 1900000, 1933000,
+            1966000, 2000000, 2033000, 2066000, 2100000, 2133000, 2166000, 2200000, 2233000, 2266000,
+            2300000, 2333000, 2366000, 2400000, 2433000, 2466000, 2500000, 2533000, 2566000, 2600000,
+            2633000, 2666000, 2700000, 2733000, 2766000, 2800000, 2833000, 2866000, 2900000, 2933000,
+            2966000, 3000000, 3033000, 3066000, 3100000, 3133000, 3166000, 3200000, 3233000, 3266000,
+            3300000, 3333000, 3366000, 3400000, 3433000, 3466000, 3500000,
+        };
+
+        for (u32 freq : stepFreqs33) {
+            if (freq > C.marikoEmcMaxClock) {
+                break;
+            }
+            newEmcList.push_back(freq);
+        }
+
+        if (newEmcList.back() != C.marikoEmcMaxClock) {
+            newEmcList.push_back(static_cast<u32>(C.marikoEmcMaxClock));
+        }
+
+        newEmcList.resize(std::min(newEmcList.size(), EmcDvfsTableEntryLimit));
+    }
+
+    /* allow33: build the 33MHz list. When false, 33MHz step mode falls back to 66MHz like the stock loader does. */
+    void MtcGenerateFreqTables(bool allow33) {
         newEmcList.clear();
-        newEmcList.reserve(DvfsTableEntryCount);
+        newEmcList.reserve(EmcDvfsTableEntryCount);
         newEmcList.insert(newEmcList.end(), std::begin(EmcListDefault), std::end(EmcListDefault));
 
         if (C.marikoEmcMaxClock <= EmcClkOSLimit) {
@@ -671,6 +725,13 @@ namespace ams::ldr::hoc::pcv::mariko {
 
         u32 stepRate = 0;
         switch (C.stepMode) {
+            case StepMode_33MHz:
+                if (allow33) {
+                    MtcGenerate33StepTable();
+                    return;
+                }
+                stepRate = 66667;
+                break;
             case StepMode_66MHz:
                 stepRate = 66667;
                 break;
@@ -758,6 +819,12 @@ namespace ams::ldr::hoc::pcv::mariko {
         constexpr size_t RemainingRegionSize = (mariko::MtcFullTableSize) * (mariko::MtcFullTableCount - 1) + (erista::MtcFullTableSize * (erista::MtcFullTableCount - 1));
         memset(firstTable + mariko::MtcFullTableSize, 0, RemainingRegionSize);
     }
+
+    /* MtcExtendTables writes one table per EMC entry from the start of the region cleared above. */
+    /* With the EMC 64 LUT that is up to EmcDvfsTableEntryLimit tables, which must still fit.     */
+    static_assert(EmcDvfsTableEntryLimit * sizeof(MarikoMtcTable) <=
+                  mariko::MtcFullTableSize * mariko::MtcFullTableCount + erista::MtcFullTableSize * (erista::MtcFullTableCount - 1),
+                  "EMC 64 LUT MTC tables do not fit into pcv's MTC table region");
 
     void MtcExtendTables(MarikoMtcTable *table) {
         for (u32 i = mariko::MtcTableCountDefault; i < newEmcList.size(); ++i) {
@@ -905,15 +972,33 @@ namespace ams::ldr::hoc::pcv::mariko {
         #undef DVB
         #undef DVB_OC
 
-        DvbEntry emcDvbTableOc[newEmcList.size()];
+        /* With the EMC 64 LUT the EMC list is longer than pcv's 32-entry DVB table. Keep the stock entries, */
+        /* then every other 33MHz entry (66MHz spacing) and always the max clock, and leave the last slot    */
+        /* empty like the stock tables do. */
+        std::vector<u32> dvbList = newEmcList;
+        if (g_lut64Active && dvbList.size() > DvfsTableEntryLimit) {
+            std::vector<u32> reduced(newEmcList.begin(), newEmcList.begin() + EmcListSizeDefault);
+            for (size_t i = EmcListSizeDefault; i < newEmcList.size(); i += 2) {
+                reduced.push_back(newEmcList[i]);
+            }
+
+            reduced.resize(std::min(reduced.size(), DvfsTableEntryLimit - 1));
+            if (reduced.back() != newEmcList.back()) {
+                reduced.push_back(newEmcList.back());
+            }
+
+            dvbList = std::move(reduced);
+        }
+
+        DvbEntry emcDvbTableOc[dvbList.size()];
 
         u32 bracketIndex = 0;
-        for (u32 i = 0; i < newEmcList.size(); ++i) {
-            while (newEmcList[i] >= emcDvbOcTableBrackets[bracketIndex + 1].freq) {
+        for (u32 i = 0; i < dvbList.size(); ++i) {
+            while (dvbList[i] >= emcDvbOcTableBrackets[bracketIndex + 1].freq) {
                 ++bracketIndex;
             }
 
-            emcDvbTableOc[i].freq = newEmcList[i];
+            emcDvbTableOc[i].freq = dvbList[i];
             std::memcpy(emcDvbTableOc[i].volt, emcDvbOcTableBrackets[bracketIndex].volt, sizeof(emcDvbTableOc[i].volt));
         }
 
@@ -1136,9 +1221,317 @@ namespace ams::ldr::hoc::pcv::mariko {
         R_SUCCEED();
     }
 
+    /* ---------------------------------------------------------------------------------------------- */
+    /* EMC 64 LUT (33MHz step mode)                                                                   */
+    /* Every patcher validates first and writes nothing while g_lut64DryRun is set, so the whole set  */
+    /* can be probed before anything is changed.                                                      */
+    /* ---------------------------------------------------------------------------------------------- */
+
+    /* Widen InitDram for a >32-entry EMC DVFS list. Freq array can be dropped to free 264 bytes, relocate the Soc LUT to that space */
+    Result EmcSocLutReloc(u32 *ptr) {
+        constexpr u32 Window = 48;
+        R_UNLESS(ptr - Window >= nsoStart, ldr::ResultInvalidEmcSocLut());
+        R_UNLESS(EmcSocLutPatternFn(ptr),  ldr::ResultInvalidEmcSocLut()); /* str lut,[rail+0x120] ; str n,[rail+0x154] */
+
+        u32 *freqStore = ScanAssembly(ptr - Window, Window, EmcSocFreqStoreAsm, asm_compare_no_rd); /* str x?,[x8,#0x18] */
+        u32 *voltStore = ScanAssembly(ptr - Window, Window, EmcSocVoltStoreAsm, asm_compare_no_rd); /* str w?,[x8,#0x48] */
+        u32 *readLoad  = ScanAssembly(ptr - Window, Window, EmcSocReadLoadAsm,  asm_compare_no_rd); /* ldr w?,[x9,#0x48] */
+        R_UNLESS(freqStore && voltStore && readLoad, ldr::ResultInvalidEmcSocLut());
+        R_UNLESS(voltStore - 2 >= ptr - Window,      ldr::ResultInvalidEmcSocLut());
+
+        u32 *voltBase = voltStore - 2;   /* `add Xb,Xsrc,Xi,LSL#2` (a cmn sits between it and store) */
+        R_UNLESS(AsmIsAddShiftedReg64(*voltBase) && asm_get_rd(*voltBase) == AsmGetRn(*voltStore),
+                 ldr::ResultInvalidEmcSocLut());
+
+        /* adrp Xl ; add Xl,Xl,#off ; ... ; str Xl,[rail,#0x120] */
+        const u32 lutReg  = asm_get_rd(ptr[0]);
+        const u32 railReg = AsmGetRn(ptr[0]);
+        R_UNLESS(AsmIsAdrp(ptr[-3]) && asm_get_rd(ptr[-3]) == lutReg, ldr::ResultInvalidEmcSocLut());
+        R_UNLESS(AsmIsAddImm64(ptr[-2]) && asm_get_rd(ptr[-2]) == lutReg && AsmGetRn(ptr[-2]) == lutReg,
+                 ldr::ResultInvalidEmcSocLut());
+
+        const u32 srcBase = AsmGetRn(*voltBase);   /* rail ptr at +0x20 */
+        const u32 wBase   = asm_get_rd(*voltBase); /* base reg */
+        const u32 wIdx    = AsmGetRm(*voltBase);   /* loop index */
+
+        /* The abort branch taken on a bad readback. */
+        u32 *abortBranch = nullptr;
+        for (u32 i = 1; i <= 4; ++i) {
+            if (AsmIsBCond(readLoad[i])) {
+                abortBranch = &readLoad[i];
+                break;
+            }
+        }
+
+        if (g_lut64DryRun) {
+            R_SUCCEED();
+        }
+
+        PATCH_OFFSET(freqStore,     NopIns); /* Unneeded */
+        PATCH_OFFSET(voltBase,      AsmMakeLdrImm64(wBase, srcBase, 0x20)); /* ldr Xb,[Xsrc,#0x20] (rail) */
+        PATCH_OFFSET(voltStore - 1, AsmMakeAddImm64(wBase, wBase, 0x18));  /* add Xb,Xb,#0x18 (was cmn) */
+        PATCH_OFFSET(voltStore,     AsmSetLdStRegOffset(*voltStore, wIdx)); /* str Wv,[Xb,Xi,LSL#2] -> rail+0x18+i*4 */
+        PATCH_OFFSET(voltStore + 1, NopIns); /* Unneeded */
+
+        /* rail+0x18 as the socMinLut pointer. */
+        PATCH_OFFSET(ptr - 3, NopIns);
+        PATCH_OFFSET(ptr - 2, AsmMakeAddImm64(lutReg, railReg, 0x18)); /* add Xl,rail,#0x18 */
+
+        /* Drop the abort branch in case of a bad read */
+        if (abortBranch != nullptr) {
+            PATCH_OFFSET(abortBranch, NopIns);
+        }
+
+        R_SUCCEED();
+    }
+
+    Result EmcDvfsCountLimit(u32 *ptr) {
+        /* Local context: cbz w?,<skip> ; cmp w?,#0x21 ; b.cs <abort> */
+        R_UNLESS(ptr - 1 >= nsoStart,         ldr::ResultInvalidEmcDvfsCount());
+        R_UNLESS(EmcDvfsCountPatternFn(ptr),  ldr::ResultInvalidEmcDvfsCount());
+
+        if (g_lut64DryRun) {
+            R_SUCCEED();
+        }
+
+        /* cmp w?,#0x21 -> cmp w?,#EmcDvfsTableEntryCount */
+        PATCH_OFFSET(ptr, AsmSubsSetImm12(*ptr, static_cast<u16>(EmcDvfsTableEntryCount)));
+        R_SUCCEED();
+    }
+
+    Result EmcRateListLimit(u32 *ptr) {
+        /* ptr = cmp w?,#0x20 ; ptr[1] = csel w?,w?,w?,lt (w? = min(maxCount, 32)) ; ptr[2] = bl */
+        R_UNLESS(EmcRateListPatternFn(ptr), ldr::ResultInvalidEmcRateList());
+
+        /* The csel's Rm holds the 32 cap. */
+        const u32 capReg = AsmGetRm(ptr[1]);
+        const u32 capMov = AsmMakeMovzW(capReg, 0x20); /* movz w<Rm>,#0x20 */
+
+        u32 *movPtr = nullptr;
+        for (u32 i = 1; i <= 16 && ptr - i >= nsoStart; ++i) {
+            if (*(ptr - i) == capMov) {
+                movPtr = ptr - i;
+                break;
+            }
+        }
+        R_UNLESS(movPtr, ldr::ResultInvalidEmcRateList());
+
+        if (g_lut64DryRun) {
+            R_SUCCEED();
+        }
+
+        /* min(maxCount, 32) -> min(maxCount, EmcDvfsTableEntryCount). */
+        PATCH_OFFSET(ptr, AsmSubsSetImm12(*ptr, static_cast<u16>(EmcDvfsTableEntryCount)));     /* cmp  w?,#64 */
+        PATCH_OFFSET(movPtr, asm_set_imm16(*movPtr, static_cast<u16>(EmcDvfsTableEntryCount))); /* movz w?,#64 */
+        R_SUCCEED();
+    }
+
+    Result EmcRateSessLimit(u32 *ptr) {
+        u32 movzI = 0;
+        R_UNLESS(EmcRateSessFindClamp(ptr, nullptr, nullptr, &movzI), ldr::ResultInvalidEmcRateList());
+
+        /* Reject cmd11 GetDvfsTable. */
+        for (u32 i = 1; i <= 24; ++i) {
+            const u32 w = ptr[i];
+            if (AsmIsSubX29Imm(w) && AsmGetImm12(w) >= 0x20u) {  /* sub x?,x29,#>=0x20 */
+                R_THROW(ldr::ResultInvalidEmcRateList());
+            }
+        }
+
+        /*  mov x<desc>,x2 */
+        u32 descReg = 0xFFu;
+        for (u32 i = 1; i <= 24; ++i) {
+            if (AsmIsMovReg(ptr[i], 2)) {
+                descReg = asm_get_rd(ptr[i]);
+                break;
+            }
+        }
+        R_UNLESS(descReg != 0xFFu, ldr::ResultInvalidEmcRateList());
+
+        /* Repoint the duplicated-imm pair */
+        u32 *adds[8];
+        u32 addImm[8];
+        u32 nAdds = 0;
+        for (u32 i = 1; i <= 24 && nAdds < 8; ++i) {
+            const u32 w = ptr[i];
+            if (AsmIsAddSpImm(w)) {   /* add x?,sp,#imm12 (shift 0) */
+                adds[nAdds]   = ptr + i;
+                addImm[nAdds] = AsmGetImm12(w);
+                ++nAdds;
+            }
+        }
+
+        u32 *dupAdds[2] = {};
+        u32 nDup = 0;
+        for (u32 a = 0; a < nAdds; ++a) {
+            bool dup = false;
+            for (u32 b = 0; b < nAdds; ++b) {
+                if (a != b && addImm[a] == addImm[b]) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                R_UNLESS(nDup < 2, ldr::ResultInvalidEmcRateList());
+                dupAdds[nDup++] = adds[a];
+            }
+        }
+        R_UNLESS(nDup == 2, ldr::ResultInvalidEmcRateList());
+
+        if (g_lut64DryRun) {
+            R_SUCCEED();
+        }
+
+        for (u32 *add : dupAdds) {
+            PATCH_OFFSET(add, AsmMakeLdrImm64(asm_get_rd(*add), descReg, 0)); /* ldr x?,[x<desc>] */
+        }
+
+        /* min(maxCount, 32) -> min(maxCount, EmcDvfsTableEntryCount) */
+        PATCH_OFFSET(ptr,         AsmSubsSetImm12(*ptr, static_cast<u16>(EmcDvfsTableEntryCount)));           /* cmp  w?,#64 */
+        PATCH_OFFSET(ptr + movzI, asm_set_imm16(*(ptr + movzI), static_cast<u16>(EmcDvfsTableEntryCount)));  /* movz w?,#64 */
+        R_SUCCEED();
+    }
+
+    /* Find the call that fills a shared clock bus's 32-entry frequency table. Nothing is written here; */
+    /* the call is redirected through a trampoline once all patches went through (BusFreqRelocInstall). */
+    Result BusFreqRelocFind(u32 *ptr) {
+        R_UNLESS(BusFreqRelocPatternFn(ptr), ldr::ResultInvalidBusFreqReloc());
+
+        const u32 busReg  = AsmGetRn(ptr[0]);   /* ldr Xbuf,[Xbus,#0x10] : bus struct pointer  */
+        const u32 bufReg  = asm_get_rd(ptr[0]); /*                        : freq-buffer argument */
+        const u32 cntReg  = asm_get_rd(ptr[1]); /* add Xcnt,Xbus,#0x18    : &count argument     */
+        const u32 railReg = asm_get_rd(ptr[2]); /* str Xrail,[Xbus,#0x50] : rail argument       */
+
+        /* The buffer is a call argument and the bus pointer has to stay intact up to the call. */
+        R_UNLESS(bufReg <= 7,                                                ldr::ResultInvalidBusFreqReloc());
+        R_UNLESS(busReg != 31 && busReg != bufReg && busReg != cntReg,       ldr::ResultInvalidBusFreqReloc());
+
+        /* Pick 3 scratch registers (caller-saved, never arguments). */
+        u32 s[3];
+        u32 sc = 0;
+        for (u32 r = 9; r <= 15 && sc < 3; ++r) {
+            if (r != busReg && r != bufReg && r != cntReg && r != railReg) {
+                s[sc++] = r;
+            }
+        }
+        R_UNLESS(sc == 3, ldr::ResultInvalidBusFreqReloc());
+
+        busReloc.call   = ptr + 3;
+        busReloc.busReg = busReg;
+        busReloc.bufReg = bufReg;
+        busReloc.bufOff = AsmGetLdStImm64Off(ptr[0]);
+        std::memcpy(busReloc.scratch, s, sizeof(s));
+        R_SUCCEED();
+    }
+
+    /* Redirect the bus table fill through a trampoline that hands every bus a bigger table:     */
+    /*     adrp s0,data ; add s0,s0,#lo ; ldr w1,[s0] ; cmp w1,#Count ; b.hs 1f                   */
+    /*     add w2,w1,#1 ; str w2,[s0] ; add s0,s0,#table ; add Xbuf,s0,s1,lsl #9                 */
+    /*     str Xbuf,[Xbus,#0x10]                                                                  */
+    /* 1:  b GetDvfsRailUniqueFreqList                                                           */
+    /* Once BusFreqTableCount tables are handed out, further calls keep pcv's own table.          */
+    Result BusFreqRelocInstall() {
+        R_UNLESS(busReloc.call != nullptr, ldr::ResultInvalidBusFreqReloc());
+        R_TRY(Hooks().CheckEnabled());
+
+        auto *data = Hooks().DataAlloc<BusRelocData>();
+        R_UNLESS(data != nullptr, ldr::ResultHookDataOutOfMemory());
+
+        u32 *t = Hooks().ReserveCode(BusTrampolineWords);
+        R_UNLESS(t != nullptr, ldr::ResultHookArenaOutOfMemory());
+
+        const uintptr_t trampVa  = Hooks().ToVa(t);
+        const uintptr_t dataVa   = Hooks().ToVa(data);
+        const uintptr_t callVa   = Hooks().ToVa(busReloc.call);
+        const uintptr_t realFnVa = AsmBranchTarget(*busReloc.call, callVa);
+
+        const u32 s0 = busReloc.scratch[0];
+        const u32 s1 = busReloc.scratch[1];
+        const u32 s2 = busReloc.scratch[2];
+
+        constexpr u32 SkipIndex = BusTrampolineWords - 1;
+        constexpr u32 BranchIndex = 4;
+
+        t[0]  = AsmMakeAdrp(trampVa, dataVa, s0);                                    /* adrp s0,<data>          */
+        t[1]  = AsmMakeAddImm64(s0, s0, static_cast<u32>(dataVa & 0xFFF));         /* add  s0,s0,#lo           */
+        t[2]  = AsmMakeLdrImm32(s1, s0, offsetof(BusRelocData, counter));           /* w1 = counter             */
+        t[3]  = AsmMakeCmpImm32(s1, BusFreqTableCount);                             /* cmp  w1,#Count           */
+        t[BranchIndex] = AsmMakeBCond(CondHs, SkipIndex - BranchIndex);             /* b.hs skip                */
+        t[5]  = AsmMakeAddImm32(s2, s1, 1);                                          /* w2 = counter + 1         */
+        t[6]  = AsmMakeStrImm32(s2, s0, offsetof(BusRelocData, counter));           /* counter++                */
+        t[7]  = AsmMakeAddImm64(s0, s0, offsetof(BusRelocData, table));             /* s0 = tables              */
+        t[8]  = AsmMakeAddShiftedReg64(busReloc.bufReg, s0, s1, BusFreqTableShift); /* Xbuf = table[counter]    */
+        t[9]  = AsmMakeStrImm64(busReloc.bufReg, busReloc.busReg, busReloc.bufOff); /* bus->allowedFreqTable    */
+        t[SkipIndex] = EncodeB(trampVa + SkipIndex * sizeof(u32), realFnVa);        /* tail call the original   */
+
+        PATCH_OFFSET(busReloc.call, EncodeBL(callVa, trampVa));
+        R_SUCCEED();
+    }
+
+    namespace {
+
+        using Lut64Patches = std::array<PatcherEntry<u32>, 5>;
+
+        Lut64Patches MakeLut64Patches() {
+            return Lut64Patches{{
+                { "EMC DVFS Count", &EmcDvfsCountLimit, 1, &EmcDvfsCountPatternFn },
+                { "EMC SoC LUT",    &EmcSocLutReloc,    1, &EmcSocLutPatternFn    },
+                { "EMC Rate List",  &EmcRateListLimit,  0, &EmcRateListPatternFn  },
+                { "EMC Rate Sess",  &EmcRateSessLimit,  1, &EmcRateSessPatternFn  },
+                { "Bus Freq Reloc", &BusFreqRelocFind,  1, &BusFreqRelocPatternFn },
+            }};
+        }
+
+        /* Validates every EMC 64 LUT site and the room for the bus trampoline, without writing anything. */
+        bool Lut64Probe(uintptr_t mapped_nso, size_t nso_size) {
+            if (!Hooks().IsEnabled() ||
+                Hooks().CaveFree() < BusTrampolineWords * sizeof(u32) ||
+                Hooks().DataFree() < util::AlignUp(sizeof(BusRelocData), 8)) {
+                LOGGING("EMC 64 LUT: no room for the bus trampoline");
+                return false;
+            }
+
+            Lut64Patches probes = MakeLut64Patches();
+
+            g_lut64DryRun = true;
+            for (uintptr_t ptr = mapped_nso; ptr <= mapped_nso + nso_size - sizeof(MarikoMtcTable); ptr += sizeof(u32)) {
+                u32 *ptr32 = reinterpret_cast<u32 *>(ptr);
+                for (auto &entry : probes) {
+                    if (R_SUCCEEDED(entry.SearchAndApply(ptr32))) {
+                        break;
+                    }
+                }
+            }
+            g_lut64DryRun = false;
+
+            bool ok = true;
+            for (auto &entry : probes) {
+                LOGGING("EMC 64 LUT probe %s Count: %zu", entry.description, entry.patched_count);
+                if (R_FAILED(entry.CheckResult())) {
+                    ok = false;
+                }
+            }
+
+            busReloc = {};
+            return ok;
+        }
+
+    }
+
     void Patch(uintptr_t mapped_nso, size_t nso_size) {
         nsoStart = reinterpret_cast<u32 *>(mapped_nso);
-        MtcGenerateFreqTables();
+
+        /* 33MHz step mode needs more than 32 EMC DVFS entries, which only works with the EMC 64 LUT patches. */
+        /* Probe them first and fall back to the 66MHz table if any site is missing, so the console boots.   */
+        g_lut64Active = false;
+        MtcGenerateFreqTables(true);
+        if (C.stepMode == StepMode_33MHz && newEmcList.size() > DvfsTableEntryLimit) {
+            g_lut64Active = Lut64Probe(mapped_nso, nso_size);
+            if (!g_lut64Active) {
+                MtcGenerateFreqTables(false);
+            }
+        }
+
         u32 CpuCvbDefaultMaxFreq = static_cast<u32>(GetDvfsTableLastEntry(CpuCvbTableDefault)->freq);
         u32 GpuCvbDefaultMaxFreq = static_cast<u32>(GetDvfsTableLastEntry(GpuCvbTableDefault)->freq);
 
@@ -1165,11 +1558,24 @@ namespace ams::ldr::hoc::pcv::mariko {
             { "SOC Volt Limit",    &SocVoltLimit,          1, nullptr,  SocVoltLimitOfficial       },
         };
 
+        Lut64Patches lut64Patches = MakeLut64Patches();
+
         for (uintptr_t ptr = mapped_nso; ptr <= mapped_nso + nso_size - sizeof(MarikoMtcTable); ptr += sizeof(u32)) {
             u32 *ptr32 = reinterpret_cast<u32 *>(ptr);
+            bool applied = false;
             for (auto &entry : patches) {
                 if (R_SUCCEEDED(entry.SearchAndApply(ptr32))) {
+                    applied = true;
                     break;
+                }
+            }
+
+            /* The EMC 64 LUT sites never overlap the stock ones. */
+            if (!applied && g_lut64Active) {
+                for (auto &entry : lut64Patches) {
+                    if (R_SUCCEEDED(entry.SearchAndApply(ptr32))) {
+                        break;
+                    }
                 }
             }
         }
@@ -1180,6 +1586,23 @@ namespace ams::ldr::hoc::pcv::mariko {
                 panic::SmcError(panic::Patch);
 
                 CRASH(entry.description);
+            }
+        }
+
+        if (g_lut64Active) {
+            for (auto &entry : lut64Patches) {
+                LOGGING("%s Count: %zu\n", entry.description, entry.patched_count);
+                if (R_FAILED(entry.CheckResult())) {
+                    panic::SmcError(panic::Patch);
+
+                    CRASH(entry.description);
+                }
+            }
+
+            if (R_FAILED(BusFreqRelocInstall())) {
+                panic::SmcError(panic::Patch);
+
+                CRASH("Bus Freq Reloc");
             }
         }
     }

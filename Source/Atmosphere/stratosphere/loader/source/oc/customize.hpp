@@ -40,6 +40,7 @@ enum StepMode: u32 {
     StepMode_100MHz = 1,
     StepMode_Jedec  = 2,
     StepMode_133MHz = 3,
+    StepMode_33MHz  = 4, /* Mariko only. Needs the EMC 64 LUT patches, falls back to 66MHz if they can't be applied. */
 };
 
 enum ReadLatency: u32 {
