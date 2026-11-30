@@ -220,6 +220,7 @@
     "Horizon OC\nKip config set failed": "Horizon OC\nKIP 설정에 실패했습니다",
     "Kip is not loaded!": "KIP이 로드되지 않았습니다!",
     "Horizon OC\nKIP has been updated\nPlease reboot your console": "Horizon OC\nKIP이 업데이트되었습니다\n본체를 재부팅하세요",
+    "Horizon OC\n33MHz step mode unavailable\nUsing 66MHz steps": "Horizon OC\n33MHz 스텝 모드를 사용할 수 없습니다\n66MHz 스텝으로 동작합니다",
     "Horizon OC has been installed": "Horizon OC가 설치되었습니다",
     "Horizon OC\nConfig Buffer Mismatch": "Horizon OC\n설정 버퍼가 일치하지 않습니다",
     "Horizon OC\nDeactivated frequency.\nReboot to apply.": "Horizon OC\n주파수가 비활성화되었습니다.\n적용하려면 재부팅하세요.",

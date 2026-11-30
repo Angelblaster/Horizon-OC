@@ -57,6 +57,11 @@ namespace ams::ldr {
     R_DEFINE_ERROR_RESULT(HookPayloadEscapes,        1023);
     R_DEFINE_ERROR_RESULT(HookDataOutOfMemory,       1024);
     R_DEFINE_ERROR_RESULT(HookUnavailable,           1025);
+    /* EMC 64 LUT (33MHz step mode). */
+    R_DEFINE_ERROR_RESULT(InvalidEmcDvfsCount,       1026);
+    R_DEFINE_ERROR_RESULT(InvalidEmcSocLut,          1027);
+    R_DEFINE_ERROR_RESULT(InvalidEmcRateList,        1028);
+    R_DEFINE_ERROR_RESULT(InvalidBusFreqReloc,       1029);
 }
 
 namespace ams::ldr::hoc {

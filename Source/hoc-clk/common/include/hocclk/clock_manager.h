@@ -95,7 +95,7 @@ typedef struct
     };
 } HocClkTitleProfileList;
 
-#define HOCCLK_FREQ_LIST_MAX 48
+#define HOCCLK_FREQ_LIST_MAX 64 /* 33MHz step mode (EMC 64 LUT) can produce up to 63 RAM entries. */
 
 #define HOCCLK_GLOBAL_PROFILE_TID 0xA111111111111111
 

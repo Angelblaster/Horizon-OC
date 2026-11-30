@@ -277,6 +277,11 @@ namespace ams::ldr::hoc::pcv {
                 R_SUCCEED();
             }
 
+            /* Reserves raw code words in the cave (e.g. for a generated trampoline). Loader-side pointer, nullptr if out of space. */
+            u32 *ReserveCode(size_t words) {
+                return this->AllocCode(words);
+            }
+
             /* Checks entry to first ret that everything still points to valid data. */
             Result ValidatePayloadFn(const void *fn) const {
                 constexpr u32 MaxInstructions = 512;

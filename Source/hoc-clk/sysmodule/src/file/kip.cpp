@@ -213,6 +213,14 @@ namespace kip {
         }
         fclose(fp);
 
+        /* The KIP on the SD card is what the loader used this boot, until the migration below or the overlay */
+        /* rewrites it. Remember the values the RAM frequency list depends on (33MHz step mode). */
+        if (clockManager::patchedStepMode == ~0u) {
+            clockManager::patchedStepMode = cust_get_step_mode(&table);
+            clockManager::patchedEmcMaxClock = (board::GetSocType() == HocClkSocType_Mariko) ? cust_get_mariko_emc_max(&table)
+                                                                                              : cust_get_erista_emc_max(&table);
+        }
+
         // if(cust_get_cust_rev(&table) != CUST_REV) {
         //     notification::writeNotification("Horizon OC\nKip version mismatch\nPlease reinstall Horizon OC");
         //     return;

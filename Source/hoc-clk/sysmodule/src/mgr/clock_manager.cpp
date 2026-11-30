@@ -58,6 +58,9 @@ namespace clockManager {
     std::uint64_t gLastPowerLogNs = 0;
     std::uint64_t gLastCsvWriteNs = 0;
 
+    u32 patchedEmcMaxClock = 0;
+    u32 patchedStepMode    = ~0u;
+
     bool IsAssignableHz(HocClkModule module, std::uint32_t hz) {
         switch (module) {
             case HocClkModule_CPU:
@@ -183,6 +186,72 @@ namespace clockManager {
         return shouldLog;
     }
 
+    /* 33MHz step mode (EMC 64 LUT): pcv's IPC may not report every entry, so the MEM list is rebuilt from the */
+    /* step table. This only happens when the loader really built the 33MHz table this boot: 1633MHz exists in */
+    /* no other step mode, and the loader falls back to 66MHz when it can't apply the EMC 64 LUT patches.     */
+    void RefreshMem33StepList(const std::uint32_t *pcvFreqs, std::uint32_t pcvCount) {
+        constexpr u32 Step33MarkerHz  = 1633000000;
+        constexpr u64 EmcClkOSLimitHz = 1600000ULL * 1000;  // 1600 MHz
+
+        bool has33 = false;
+        u32 pcvMaxHz = 0;
+        for (u32 i = 0; i < pcvCount; ++i) {
+            if (pcvFreqs[i] == Step33MarkerHz) {
+                has33 = true;
+            }
+            pcvMaxHz = std::max(pcvMaxHz, pcvFreqs[i]);
+        }
+
+        if (!has33) {
+            /* 33MHz was set in the KIP, but the loader had to fall back (EMC 64 LUT patches not applicable). */
+            if (patchedStepMode == 4 /* 33 MHz */ && patchedEmcMaxClock > 2533000) {
+                notification::writeNotification("Horizon OC\n33MHz step mode unavailable\nUsing 66MHz steps");
+            }
+            return;
+        }
+
+        u64 maxHz = static_cast<u64>(patchedEmcMaxClock) * 1000;
+        if (maxHz < EmcClkOSLimitHz) {
+            maxHz = pcvMaxHz;
+        }
+
+        /* Keep the stock entries up to the OS limit. */
+        u32 kept = 0;
+        for (u32 i = 0; i < gFreqTable[HocClkModule_MEM].count; ++i) {
+            if (static_cast<u64>(gFreqTable[HocClkModule_MEM].list[i]) <= EmcClkOSLimitHz) {
+                gFreqTable[HocClkModule_MEM].list[kept++] = gFreqTable[HocClkModule_MEM].list[i];
+            }
+        }
+        gFreqTable[HocClkModule_MEM].count = kept;
+
+        auto push = [&](u64 freqHz) {
+            if (freqHz > maxHz || gFreqTable[HocClkModule_MEM].count >= HOCCLK_FREQ_LIST_MAX) {
+                return;
+            }
+            gFreqTable[HocClkModule_MEM].list[gFreqTable[HocClkModule_MEM].count++] = static_cast<u32>(freqHz);
+        };
+
+        /* Same table as the loader's MtcGenerate33StepTable. */
+        static const u32 stepFreqs33[] = {
+            1633000, 1666000, 1700000, 1733000, 1766000, 1800000, 1833000, 1866000, 1900000, 1933000,
+            1966000, 2000000, 2033000, 2066000, 2100000, 2133000, 2166000, 2200000, 2233000, 2266000,
+            2300000, 2333000, 2366000, 2400000, 2433000, 2466000, 2500000, 2533000, 2566000, 2600000,
+            2633000, 2666000, 2700000, 2733000, 2766000, 2800000, 2833000, 2866000, 2900000, 2933000,
+            2966000, 3000000, 3033000, 3066000, 3100000, 3133000, 3166000, 3200000, 3233000, 3266000,
+            3300000, 3333000, 3366000, 3400000, 3433000, 3466000, 3500000,
+        };
+        for (u32 f : stepFreqs33) {
+            push(static_cast<u64>(f) * 1000);
+        }
+
+        if (gFreqTable[HocClkModule_MEM].count == 0 ||
+            static_cast<u64>(gFreqTable[HocClkModule_MEM].list[gFreqTable[HocClkModule_MEM].count - 1]) != maxHz) {
+            push(maxHz);
+        }
+
+        fileUtils::LogLine("[mgr] 33MHz step list: %u entries, max %u kHz", gFreqTable[HocClkModule_MEM].count, static_cast<u32>(maxHz / 1000));
+    }
+
     void RefreshFreqTableRow(HocClkModule module) {
         std::scoped_lock lock{ gContextMutex };
 
@@ -293,6 +362,10 @@ namespace clockManager {
 
             gFreqTable[module].count++;
             hz++;
+        }
+
+        if (module == HocClkModule_MEM && board::GetSocType() == HocClkSocType_Mariko && kip::kipAvailable) {
+            RefreshMem33StepList(freqs, count);
         }
 
         fileUtils::LogLine("[mgr] count = %u", gFreqTable[module].count);
@@ -741,6 +814,11 @@ namespace clockManager {
         gContext = {};
         gContext.applicationId = 0;
         gContext.profile = HocClkProfile_Handheld;
+
+        /* Load the KIP customize table before building the freq tables: the MEM freq-list */
+        /* synthesis for the 33MHz step mode needs the max clock and step mode the loader used. */
+        kip::GetKipData();
+
         for (unsigned int module = 0; module < HocClkModule_EnumMax; module++) {
             gContext.freqs[module] = 0;
             gContext.realFreqs[module] = 0;
@@ -758,8 +836,6 @@ namespace clockManager {
         gRunning = false;
         gLastTempLogNs = 0;
         gLastCsvWriteNs = 0;
-
-        kip::GetKipData();
 
         board::FuseData *fuse = board::GetFuseData();
 

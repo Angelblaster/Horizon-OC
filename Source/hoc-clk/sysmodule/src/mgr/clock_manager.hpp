@@ -50,6 +50,11 @@ namespace clockManager {
     extern std::uint64_t gLastPowerLogNs;
     extern std::uint64_t gLastCsvWriteNs;
 
+    /* RAM max clock and step mode the loader actually used this boot, read from the KIP before any */
+    /* migration or overlay edit can change it (0 / ~0 until read). */
+    extern u32 patchedEmcMaxClock;
+    extern u32 patchedStepMode;
+
     void Initialize();
     void Exit();
 
