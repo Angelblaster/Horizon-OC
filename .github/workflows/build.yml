@@ -2,9 +2,14 @@ name: Build Horizon OC Zeus
 
 on:
   push:
-    branches: [ develop, main, master ]
+    branches: [ develop, main, master, 2.6.1-33mhz ]
   pull_request:
   workflow_dispatch:
+
+env:
+  # The 2.6.1 release loader is built on AMS 1.12.x, which needs libnx newer than the last tag
+  # (StorageForBatchRead, added on master 2026-10-01). Pin libnx master as of the 2.6.1 release build.
+  LIBNX_COMMIT: b156b4774fb2df7b93402169509266da7547fc4c
 
 jobs:
   build:
@@ -29,7 +34,7 @@ jobs:
           echo "DEVKITPRO=/opt/devkitpro" >> $GITHUB_ENV
           echo "DEVKITA64=/opt/devkitpro/devkitA64" >> $GITHUB_ENV
           echo "DEVKITARM=/opt/devkitpro/devkitARM" >> $GITHUB_ENV
-          echo "PATH=/opt/devkitpro/devkitA64/bin:/opt/devkitpro/devkitARM/bin:$PATH" >> $GITHUB_ENV
+          echo "PATH=/opt/devkitpro/devkitA64/bin:/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin:$PATH" >> $GITHUB_ENV
         shell: bash
 
       - name: Check devkitPro gcc and g++ versions
@@ -55,7 +60,10 @@ jobs:
           echo $GITHUB_SHA >> dist/.commit
 
       - name: Clone Libnx
-        run: git clone https://github.com/switchbrew/libnx.git --depth=1 --single-branch -b v4.12.0
+        run: |
+          git init libnx
+          git -C libnx fetch --depth=1 https://github.com/switchbrew/libnx.git "$LIBNX_COMMIT"
+          git -C libnx checkout FETCH_HEAD
 
       - name: Clone Atmosphere
         run: git clone --depth=1 --single-branch https://github.com/Atmosphere-NX/Atmosphere.git atmosphere -b $(cat ams_ver.txt)
@@ -161,15 +169,23 @@ jobs:
             "$ROOT_DIR/README.md" \
             "$DIST_DIR/README.md"
 
+          # Same as Source/hoc-clk/build.sh: languages and the notification icon
+          mkdir -p "$DIST_DIR/config/horizon-oc/lang"
+          cp -vr "$ROOT_DIR/overlay/lang/." "$DIST_DIR/config/horizon-oc/lang/"
+          mkdir -p "$DIST_DIR/config/ultrahand/assets/notifications"
+          cp -vf "$ROOT_DIR/assets/hoc.rgba" "$DIST_DIR/config/ultrahand/assets/notifications/hoc.rgba"
+
       - name: Build kip
         working-directory: build/stratosphere/loader
+        shell: bash
         run: |
           export CC="ccache aarch64-none-elf-gcc"
           export CXX="ccache aarch64-none-elf-g++"
           make -j$(($(nproc) * 4)) CXX="ccache aarch64-none-elf-g++" CC="ccache aarch64-none-elf-gcc"
           hactool -t kip1 out/nintendo_nx_arm64_armv8a/release/loader.kip --uncompress=hoc.kip
-          cp hoc.kip ../../../dist/atmosphere/kips/hoc.kip
-          
+          mkdir -p "$DIST_DIR/atmosphere/kips"
+          cp -v hoc.kip "$DIST_DIR/atmosphere/kips/hoc.kip"
+
       - name: ccache stat
         run: |
              ccache --show-stats
@@ -182,6 +198,7 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v6
         with:
-          name: horizon-oc-zeus-dist
-          path: $DIST_DIR
+          name: horizon-oc-${{ github.ref_name }}-${{ env.SHORT_SHA }}
+          path: ${{ env.DIST_DIR }}
+          if-no-files-found: error
           compression-level: 6
