@@ -74,9 +74,12 @@ jobs:
           mkdir -p build
           cp -r atmosphere/* build/
 
-      - name: Override ldr_process_creation.cpp
+      - name: Override loader (source + loader.json)
         run: |
-          cp -rf Source/Atmosphere/stratosphere/loader/source/* build/stratosphere/loader/source/
+          # Copy the whole loader folder like build.sh does. loader.json adds the FUSE MMIO mapping
+          # (0x7000F000) that GetSocSpeedo needs; without it "SOC Volt Asm" fails as soon as
+          # marikoSocVmax > 1000 and the loader stops with the purple patch panic.
+          cp -rf Source/Atmosphere/stratosphere/loader/. build/stratosphere/loader/
 
       - name: Cache ccache
         uses: actions/cache@v5.0.5
@@ -184,6 +187,22 @@ jobs:
           export CXX="ccache aarch64-none-elf-g++"
           make -j$(($(nproc) * 4)) CXX="ccache aarch64-none-elf-g++" CC="ccache aarch64-none-elf-gcc"
           hactool -t kip1 out/nintendo_nx_arm64_armv8a/release/loader.kip --uncompress=hoc.kip
+          # The kip must carry loader.json's FUSE mapping (MapRange 0x7000F000, size 0x1000).
+          python3 - hoc.kip <<'EOF'
+          import struct, sys
+          words = struct.unpack_from("<32I", open(sys.argv[1], "rb").read(), 0x80)
+          found = False
+          for i in range(len(words) - 1):
+              w, w2 = words[i], words[i + 1]
+              if (w & 0x7F) == 0x3F and (w2 & 0x7F) == 0x3F:
+                  addr = ((w >> 7) & 0xFFFFFF) << 12
+                  size = ((w2 >> 7) & 0xFFFFF) << 12
+                  if addr == 0x7000F000 and size == 0x1000:
+                      found = True
+          if not found:
+              sys.exit("hoc.kip is missing the FUSE MMIO mapping from loader.json")
+          print("hoc.kip: FUSE MMIO mapping present")
+          EOF
           mkdir -p "$DIST_DIR/atmosphere/kips"
           cp -v hoc.kip "$DIST_DIR/atmosphere/kips/hoc.kip"
 
