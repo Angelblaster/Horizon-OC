@@ -200,5 +200,6 @@ jobs:
         with:
           name: horizon-oc-${{ github.ref_name }}-${{ env.SHORT_SHA }}
           path: ${{ env.DIST_DIR }}
+          include-hidden-files: true # switch/.overlays is a hidden directory
           if-no-files-found: error
           compression-level: 6
