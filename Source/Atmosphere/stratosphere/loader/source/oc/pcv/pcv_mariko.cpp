@@ -1593,14 +1593,14 @@ namespace ams::ldr::hoc::pcv::mariko {
             for (auto &entry : lut64Patches) {
                 LOGGING("%s Count: %zu\n", entry.description, entry.patched_count);
                 if (R_FAILED(entry.CheckResult())) {
-                    panic::SmcError(panic::Patch);
+                    panic::SmcError(panic::Lut64);
 
                     CRASH(entry.description);
                 }
             }
 
             if (R_FAILED(BusFreqRelocInstall())) {
-                panic::SmcError(panic::Patch);
+                panic::SmcError(panic::BusReloc);
 
                 CRASH("Bus Freq Reloc");
             }
