@@ -134,6 +134,10 @@ namespace ams::ldr::hoc {
         constexpr u32 Cpu   = PackCode(0xF, 0x0, 0x0);
         constexpr u32 Emc   = PackCode(0x0, 0xF, 0xF);
         constexpr u32 Patch = PackCode(0x8, 0x0, 0xF);
+
+        /* 33MHz step mode (EMC 64 LUT) failures get their own colors so they can be told apart from Patch. */
+        constexpr u32 Lut64    = PackCode(0xF, 0xF, 0x0); /* Yellow: an EMC 64 LUT patch count is off. */
+        constexpr u32 BusReloc = PackCode(0x0, 0xF, 0x0); /* Green: the C2/C3 bus table trampoline could not be installed. */
     }
 
 }
