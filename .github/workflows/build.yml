@@ -2,12 +2,12 @@ name: Build Horizon OC Zeus
 
 on:
   push:
-    branches: [ develop, main, master, 2.6.1-33mhz ]
+    branches: [ develop, main, master, 2.6.1-33mhz, 2.6.2-33mhz ]
   pull_request:
   workflow_dispatch:
 
 env:
-  # The 2.6.1 release loader is built on AMS 1.12.x, which needs libnx newer than the last tag
+  # The release loader is built on AMS 1.12.x (ams_ver.txt), which needs libnx newer than the last tag
   # (StorageForBatchRead, added on master 2026-10-01). Pin libnx master as of the 2.6.1 release build.
   LIBNX_COMMIT: b156b4774fb2df7b93402169509266da7547fc4c
 
