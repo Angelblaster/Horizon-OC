@@ -2,9 +2,14 @@ name: Build Horizon OC Zeus
 
 on:
   push:
-    branches: [ develop, main, master ]
+    branches: [ develop, main, master, 2.7.0-build ]
   pull_request:
   workflow_dispatch:
+
+env:
+  # The release loader is built on AMS 1.12.x (ams_ver.txt), which needs libnx newer than the last tag
+  # (StorageForBatchRead, added on master 2026-10-01). Pin libnx master as of the 2.6.1 release build.
+  LIBNX_COMMIT: b156b4774fb2df7b93402169509266da7547fc4c
 
 jobs:
   build:
@@ -29,7 +34,7 @@ jobs:
           echo "DEVKITPRO=/opt/devkitpro" >> $GITHUB_ENV
           echo "DEVKITA64=/opt/devkitpro/devkitA64" >> $GITHUB_ENV
           echo "DEVKITARM=/opt/devkitpro/devkitARM" >> $GITHUB_ENV
-          echo "PATH=/opt/devkitpro/devkitA64/bin:/opt/devkitpro/devkitARM/bin:$PATH" >> $GITHUB_ENV
+          echo "PATH=/opt/devkitpro/devkitA64/bin:/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin:$PATH" >> $GITHUB_ENV
         shell: bash
 
       - name: Check devkitPro gcc and g++ versions
@@ -41,7 +46,8 @@ jobs:
       - name: Install ccache
         run: |
           apt-get update
-          apt-get install -y ccache
+          # python3-lz4: exosphere's split_program.py packs the secure monitor with lz4 (same as AMS's Dockerfile)
+          apt-get install -y ccache python3 python3-lz4
         shell: bash
 
       # -------------------------------------------------
@@ -55,7 +61,10 @@ jobs:
           echo $GITHUB_SHA >> dist/.commit
 
       - name: Clone Libnx
-        run: git clone https://github.com/switchbrew/libnx.git --depth=1 --single-branch -b v4.12.0
+        run: |
+          git init libnx
+          git -C libnx fetch --depth=1 https://github.com/switchbrew/libnx.git "$LIBNX_COMMIT"
+          git -C libnx checkout FETCH_HEAD
 
       - name: Clone Atmosphere
         run: git clone --depth=1 --single-branch https://github.com/Atmosphere-NX/Atmosphere.git atmosphere -b $(cat ams_ver.txt)
@@ -65,9 +74,12 @@ jobs:
           mkdir -p build
           cp -r atmosphere/* build/
 
-      - name: Override ldr_process_creation.cpp
+      - name: Override loader (source + loader.json)
         run: |
-          cp -rf Source/Atmosphere/stratosphere/loader/source/* build/stratosphere/loader/source/
+          # Copy the whole loader folder like build.sh does. loader.json adds the FUSE MMIO mapping
+          # (0x7000F000) that GetSocSpeedo needs; without it "SOC Volt Asm" fails as soon as
+          # marikoSocVmax > 1000 and the loader stops with the purple patch panic.
+          cp -rf Source/Atmosphere/stratosphere/loader/. build/stratosphere/loader/
 
       - name: Cache ccache
         uses: actions/cache@v5.0.5
@@ -151,25 +163,72 @@ jobs:
 
           echo "*** assets ***"
 
-          mkdir -p "$DIST_DIR/config/horizon-oc"
+          # 2.7.0 layout, same as Source/hoc-clk/build.sh (config.ini.template was replaced by templates/)
+          mkdir -p "$DIST_DIR/config/horizon-oc/kip" "$DIST_DIR/config/horizon-oc/profiles"
+          cp -vf "$ROOT_DIR/templates/settings.ini.template" "$DIST_DIR/config/horizon-oc/settings.ini.template"
+          cp -vf "$ROOT_DIR/templates/kip/current.ini.template" "$DIST_DIR/config/horizon-oc/kip/current.ini.template"
+          cp -vf "$ROOT_DIR/templates/profiles/README.ini" "$DIST_DIR/config/horizon-oc/profiles/README.ini"
 
-          cp -vf \
-            "$ROOT_DIR/config.ini.template" \
-            "$DIST_DIR/config/horizon-oc/config.ini.template"
-
-          cp -vf \
-            "$ROOT_DIR/README.md" \
-            "$DIST_DIR/README.md"
+          # Languages and the notification icon
+          mkdir -p "$DIST_DIR/config/horizon-oc/lang"
+          cp -vr "$ROOT_DIR/overlay/lang/." "$DIST_DIR/config/horizon-oc/lang/"
+          mkdir -p "$DIST_DIR/config/ultrahand/assets/notifications"
+          cp -vf "$ROOT_DIR/assets/hoc.rgba" "$DIST_DIR/config/ultrahand/assets/notifications/hoc.rgba"
 
       - name: Build kip
         working-directory: build/stratosphere/loader
+        shell: bash
         run: |
           export CC="ccache aarch64-none-elf-gcc"
           export CXX="ccache aarch64-none-elf-g++"
           make -j$(($(nproc) * 4)) CXX="ccache aarch64-none-elf-g++" CC="ccache aarch64-none-elf-gcc"
           hactool -t kip1 out/nintendo_nx_arm64_armv8a/release/loader.kip --uncompress=hoc.kip
-          cp hoc.kip ../../../dist/atmosphere/kips/hoc.kip
-          
+          # The kip must carry loader.json's FUSE mapping (MapRange 0x7000F000, size 0x1000).
+          python3 - hoc.kip <<'EOF'
+          import struct, sys
+          words = struct.unpack_from("<32I", open(sys.argv[1], "rb").read(), 0x80)
+          found = False
+          for i in range(len(words) - 1):
+              w, w2 = words[i], words[i + 1]
+              if (w & 0x7F) == 0x3F and (w2 & 0x7F) == 0x3F:
+                  addr = ((w >> 7) & 0xFFFFFF) << 12
+                  size = ((w2 >> 7) & 0xFFFFF) << 12
+                  if addr == 0x7000F000 and size == 0x1000:
+                      found = True
+          if not found:
+              sys.exit("hoc.kip is missing the FUSE MMIO mapping from loader.json")
+          print("hoc.kip: FUSE MMIO mapping present")
+          EOF
+          mkdir -p "$DIST_DIR/atmosphere/kips"
+          cp -v hoc.kip "$DIST_DIR/atmosphere/kips/hoc.kip"
+
+      # -------------------------------------------------
+      # exosphere.bin, built from the same AMS tree as hoc.kip (ams_ver.txt)
+      # -------------------------------------------------
+      - name: Patch exosphere
+        shell: bash
+        run: |
+          # Exactly the files build.sh applies (the BPMP / "I REFUSE" patches were reverted upstream)
+          EXO_SRC="Source/Atmosphere-Patches"
+          EXO_DEST="build/exosphere/program/source/smc"
+          LIBEXO_DEST="build/libraries/libexosphere/include/exosphere/secmon"
+          for f in secmon_define_emc_access_table.inc secmon_emc_access_table_data.inc \
+                   secmon_define_emc01_access_table.inc secmon_emc01_access_table_data.inc \
+                   secmon_define_rtc_pmc_access_table.inc secmon_rtc_pmc_access_table_data.inc \
+                   secmon_smc_register_access.cpp secmon_smc_handler.cpp; do
+            cp -v "$EXO_SRC/$f" "$EXO_DEST/"
+          done
+          cp -v "$EXO_SRC/secmon_memory_layout.hpp" "$LIBEXO_DEST/"
+
+      - name: Build exosphere
+        working-directory: build/exosphere
+        shell: bash
+        run: |
+          # No CC/CXX override: exosphere also builds an arm7tdmi (BPMP) library with devkitARM
+          make -j$(nproc)
+          mkdir -p "$DIST_DIR/atmosphere"
+          cp -v out/nintendo_nx_arm64_armv8a/release/exosphere.bin "$DIST_DIR/atmosphere/exosphere.bin"
+
       - name: ccache stat
         run: |
              ccache --show-stats
@@ -182,6 +241,8 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v6
         with:
-          name: horizon-oc-zeus-dist
-          path: $DIST_DIR
+          name: horizon-oc-${{ github.ref_name }}-${{ env.SHORT_SHA }}
+          path: ${{ env.DIST_DIR }}
+          include-hidden-files: true # switch/.overlays is a hidden directory
+          if-no-files-found: error
           compression-level: 6
